@@ -57,6 +57,13 @@ RE_TOKEN_SPLIT = re.compile(r'(\x00[^\x00]+\x00)')
 
 RE_CHAPTER_HEAD = re.compile(r'^([ 　]*)(#{1,6})[ 　]*(.*)$')
 
+def load_text_safely(path_obj):
+    for enc in ("utf-8-sig", "cp932"):
+        try:
+            return path_obj.read_text(encoding=enc)
+        except UnicodeDecodeError:
+            pass
+    return path_obj.read_text(encoding="utf-8", errors="replace")
 
 def make_ruby_html(b: str, rt: str) -> str:
     # 親文字(b)の「中心」にルビ(rt)が来るよう位置を計算し、はみ出しを制限する
@@ -193,7 +200,7 @@ def wrap_tokens(tokens: list[tuple]) -> list[str]:
                                 "？",
                                 "!",
                                 "?",
-                                "　",
+                                "\u3000",
                                 " ",
                             ):
                                 cur.append(n_html)
@@ -333,13 +340,9 @@ def build_html(pages_html: str, is_dark: bool = True, font_key: str = "gothic") 
     </style></head><body><div class="page-bg"></div>{pages_html}</body></html>"""
 
 
-def render_single_pdf(browser, input_path: Path, output_path: Path, tmp_dir: str, is_dark: bool = True, font_key: str = "gothic") -> None:
-    
-
-    # 起動済みのブラウザインスタンスを使って1ファイルをPDF変換する
-    with open(input_path, "r", encoding="utf-8-sig") as f:
-        pages_html, bookmarks = build_pages(f.read())
-
+def render_single_pdf(browser, stem_name, parsed_data, output_path, tmp_dir, is_dark=True, font_key="gothic"):
+    pages_html, bookmarks = parsed_data
+       
     _, fg_c, body_fonts, _ = get_theme(is_dark, font_key)
     footer_fonts = body_fonts.replace('"', "'")
     footer = (
@@ -358,8 +361,8 @@ def render_single_pdf(browser, input_path: Path, output_path: Path, tmp_dir: str
     header = '<div style="width:100%;height:25mm;"></div>'
     margin = {"top": "25.03mm", "bottom": "20.09mm", "left": "18.04mm", "right": "18.04mm"}
 
-    t_html = Path(tmp_dir) / f"{input_path.stem}_temp.html"
-    t_pdf = Path(tmp_dir) / f"{input_path.stem}_temp.pdf"
+    t_html = Path(tmp_dir) / f"{stem_name}_temp.html"
+    t_pdf = Path(tmp_dir) / f"{stem_name}_temp.pdf"
 
     t_html.write_text(build_html(pages_html, is_dark, font_key), encoding="utf-8")
 
@@ -394,42 +397,19 @@ def render_single_pdf(browser, input_path: Path, output_path: Path, tmp_dir: str
         writer.write(f)
 
 
-def convert_folder_to_pdfs(input_dir: str, output_dir: str, is_dark: bool = True, font_key: str = "gothic") -> None:
-    # フォルダ内の全 .txt ファイルを一括で .pdf に変換する
-    in_path = Path(input_dir)
-    out_path = Path(output_dir)
-
-    if not in_path.exists():
-        in_path.mkdir(parents=True, exist_ok=True)
-        print(f"入力フォルダを作成しました: {in_path.resolve()}")
-        print("このフォルダに .txt ファイルを入れて再実行してください。")
-        return
-
-    txt_files = sorted(in_path.glob("*.txt"))
-    if not txt_files:
-        print(f"変換対象の .txt ファイルが見つかりません: {in_path.resolve()}")
-        return
-
-    out_path.mkdir(parents=True, exist_ok=True)
-    print(f"{len(txt_files)} 件のファイルを一括変換します...")
-
-    with tempfile.TemporaryDirectory() as tmp_dir, sync_playwright() as p:
-        browser = p.chromium.launch()
-        try:
-            for idx, txt_file in enumerate(txt_files, start=1):
-                color_name = "黒背景" if is_dark else "白背景"
-                font_name = "游明朝" if font_key == "mincho" else "HGゴシックE"
-                tag = f"_{color_name}_{font_name}"
-                pdf_file = out_path / f"{txt_file.stem}{tag}.pdf"
+def batch_export_styles(src_dir, dst_dir, style_pairs):
+    in_p, out_p = Path(src_dir), Path(dst_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
+        for item in sorted(in_p.glob("*.txt")):
+            parsed = build_pages(load_text_safely(item))
+            for dark, font in style_pairs:
+                br = pw.chromium.launch()
                 try:
-                    render_single_pdf(browser, txt_file, pdf_file, tmp_dir, is_dark, font_key)
-                    print(f"[{idx}/{len(txt_files)}] 完了: {txt_file.name} -> {pdf_file.name}")
-                except Exception as e:
-                    print(f"[{idx}/{len(txt_files)}] エラー ({txt_file.name}): {e}")
-        finally:
-            browser.close()
-
-    print(f"すべての一括処理が完了しました。保存先: {out_path.resolve()}")
+                    label = f"_{'黒背景' if dark else '白背景'}_{'游明朝' if font == 'mincho' else 'HGゴシックE'}"
+                    render_single_pdf(br, item.stem, parsed, out_p / f"{item.stem}{label}.pdf", tmp, dark, font)
+                finally:
+                    br.close()
 
 
 import tkinter as tk
@@ -443,11 +423,11 @@ def run_choice_dialog(root):
     box.geometry(f"{w}x{h}+{(box.winfo_screenwidth()-w)//2}+{(box.winfo_screenheight()-h)//2}")
     tk.Label(box, text="出力するPDFのスタイルを選択", font=("Yu Gothic UI", 10, "bold"), pady=12).pack()
     items = [
-        ("1. 黒背景・白文字 ／ ゴシック体（スマホ・画面向け）", [(True, "gothic")]),
-        ("2. 白背景・黒文字 ／ ゴシック体（すっきり読みやすい）", [(False, "gothic")]),
-        ("3. 黒背景・白文字 ／ 明朝体（小説らしい雰囲気）", [(True, "mincho")]),
-        ("4. 白背景・黒文字 ／ 明朝体（文庫本・印刷向け）", [(False, "mincho")]),
-        ("5. 全4種類を一括出力（比較・配布用）", [(True, "gothic"), (False, "gothic"), (True, "mincho"), (False, "mincho")]),
+        ("1. 黒背景・白文字 ／ ゴシック体（高速・画面向け）", [(True, "gothic")]),
+        ("2. 白背景・黒文字 ／ ゴシック体（高速・印刷向け）", [(False, "gothic")]),
+        ("3. 黒背景・白文字 ／ 明朝体（小説風・描画に時間要）", [(True, "mincho")]),
+        ("4. 白背景・黒文字 ／ 明朝体（文庫風・描画に時間要）", [(False, "mincho")]),
+        ("5. 全4種類を一括出力（※長編は1種ずつ推奨）", [(True, "gothic"), (False, "gothic"), (True, "mincho"), (False, "mincho")]),
     ]
     for idx, (text, job) in enumerate(items):
         if idx == 4:
@@ -489,12 +469,13 @@ def launch_gui_app():
     
 
     try:
-        for dark_mode, font_style in tasks:
-            convert_folder_to_pdfs(INPUT_DIR, OUTPUT_DIR, dark_mode, font_style)
+        batch_export_styles(INPUT_DIR, OUTPUT_DIR, tasks)
         done_msg = "全4種類の変換が完了しました。" if len(tasks) == 4 else "PDFの変換が完了しました。"
         messagebox.showinfo("完了", done_msg)
         if os.path.isdir(OUTPUT_DIR):
             os.startfile(OUTPUT_DIR)
+    except PermissionError:
+        messagebox.showerror("ファイル使用中", "出力先のPDFが他のソフトで開かれています。\nPDFを閉じてからもう一度実行してください。")
     except Exception as err:
         messagebox.showerror("エラー", f"変換エラーが発生しました:\n{err}")
 
